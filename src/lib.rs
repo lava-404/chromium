@@ -32,7 +32,7 @@ pub struct Job {
 }
 
 #[derive(Debug, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "status", rename_all = "PascalCase")]
+#[sqlx(type_name = "Status", rename_all = "PascalCase")]
 #[serde(rename_all = "PascalCase")]
 pub enum JobStatus {
     Queued,
@@ -99,17 +99,18 @@ impl Chromium {
 
         let result = sqlx::query(
             r#"
-            INSERT INTO jobs (created_at, id, job)
-            VALUES ($1, $2, $3)
+            INSERT INTO jobs (created_at, id, job, status, payload, scheduled_at)
+            VALUES ($1, $2, $3, $5, $6, $7)
             "#,
         )
         .bind(now)
         .bind(function_id)
         .bind(&function_handler)
+        .bind(JobStatus::Queued)
+        .bind(&payload)
+        .bind(&scheduled_at)
         .execute(&self.db_pool)
         .await;
-
-        
     }
 
     async fn claim_job(&self) -> Option<Job> {
@@ -165,8 +166,24 @@ impl Chromium {
 
         let handle = task::spawn(async move {
             let payload: Option<Value> = job.payload;
+
             let result = function(payload).await;
+            if let Some(output) = result {
+
+            }
         }).await;
+    }
+
+    async fn update_job_status(&self, job_id: Uuid, job_status: JobStatus) -> Result<(), sqlx::Error> {
+        let result = sqlx::query!(
+            "UPDATE jobs SET status = $1 WHERE id = $2",
+            job_status as JobStatus,
+            job_id
+        )
+        .execute(&self.db_pool)
+        .await?;
+
+        Ok(()) 
     }
 
     async fn worker_loop(&self) {
