@@ -2,15 +2,12 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{Pool, Postgres, postgres::PgRow};
-use tokio::task;
+use sqlx::{Error, Pool, Postgres};
 use redis::Client;
 use redis::aio::ConnectionManager;
 use serde::{Serialize, Deserialize};
 use uuid::Uuid;
 use redis::AsyncCommands;
-
-use crate::JobStatus::Scheduled;
 
 pub type JobHandler =
     fn(Option<Value>) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>>;
@@ -30,9 +27,8 @@ pub struct Job {
     pub created_at: DateTime<Utc>,
     pub payload: Option<Value>
 }
-
 #[derive(Debug, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "Status", rename_all = "PascalCase")]
+#[sqlx(type_name = "status", rename_all = "PascalCase")]
 #[serde(rename_all = "PascalCase")]
 pub enum JobStatus {
     Queued,
@@ -41,7 +37,7 @@ pub enum JobStatus {
     Failed,
     Retrying,
     Cancelled,
-    Scheduled
+    Scheduled,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,7 +67,7 @@ impl Chromium {
         for _ in 0..self.worker_count {
             let chromium = Arc::clone(&self);
     
-            let handle = tokio::spawn(async move {
+            let _ = tokio::spawn(async move {
                 chromium.worker_loop().await;
             });
     
@@ -93,24 +89,26 @@ impl Chromium {
         function_handler: String,
         payload: Option<Value>,
         scheduled_at: Option<DateTime<Utc>>
-    ) {
+    ) -> Result<Uuid, Error> {
         let function_id = Uuid::new_v4();
-        let now = Utc::now();
 
-        let result = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO jobs (created_at, id, job, status, payload, scheduled_at)
-            VALUES ($1, $2, $3, $5, $6, $7)
-            "#,
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#
         )
-        .bind(now)
+        .bind(Utc::now())
         .bind(function_id)
         .bind(&function_handler)
         .bind(JobStatus::Queued)
         .bind(&payload)
         .bind(&scheduled_at)
         .execute(&self.db_pool)
-        .await;
+        .await?;
+    
+
+        Ok(function_id)
     }
 
     async fn claim_job(&self) -> Option<Job> {
@@ -155,41 +153,66 @@ impl Chromium {
         job
     }
 
-    async fn execute(&self, job: Job) {
+    async fn execute(&self, job: Job) -> Result<Option<Value>, sqlx::Error> {
         let function = match self.functions.get(&job.job) {
             Some(function) => *function,
             None => {
                 eprintln!("Handler not registered: {}", job.job);
-                return;
+                self.update_job_status(job.id, JobStatus::Failed).await?;
+                return Ok(None);
             }
         };
-
-        let handle = task::spawn(async move {
-            let payload: Option<Value> = job.payload;
-
-            let result = function(payload).await;
-            if let Some(output) = result {
-
+    
+        let payload = job.payload;
+    
+        self.update_job_status(job.id, JobStatus::Running).await?;
+    
+        let fun_result = function(payload).await;
+    
+        match fun_result {
+            Some(output) => {
+                self.update_job_status(job.id, JobStatus::Completed).await?;
+                Ok(Some(output))
             }
-        }).await;
+    
+            None => {
+                self.update_job_status(job.id, JobStatus::Failed).await?;
+                Ok(None)
+            }
+        }
     }
 
-    async fn update_job_status(&self, job_id: Uuid, job_status: JobStatus) -> Result<(), sqlx::Error> {
-        let result = sqlx::query!(
-            "UPDATE jobs SET status = $1 WHERE id = $2",
-            job_status as JobStatus,
-            job_id
+    async fn update_job_status(
+        &self,
+        job_id: Uuid,
+        job_status: JobStatus
+    ) -> Result<(), sqlx::Error> {
+    
+        sqlx::query(
+            "UPDATE jobs SET status = $1 WHERE id = $2"
         )
+        .bind(job_status)
+        .bind(job_id)
         .execute(&self.db_pool)
         .await?;
-
-        Ok(()) 
+    
+        Ok(())
     }
 
     async fn worker_loop(&self) {
         loop {
             if let Some(job) = self.claim_job().await {
-                self.execute(job).await;
+                let result  = self.execute(job).await;
+                match result {
+                    Ok(Some(output)) => {
+                        println!("{}",output)
+                    }
+                    Err(e) => {
+                        eprintln!("{}",e);
+                    } 
+                    Ok(None) => {
+                    }
+                }
             }
         }
     }
@@ -197,3 +220,103 @@ impl Chromium {
 
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+    use serde_json::json;
+
+    fn successful_handler(
+        payload: Option<Value>,
+    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> {
+        Box::pin(async move {
+            Some(payload.unwrap_or(json!({})))
+        })
+    }
+
+    #[tokio::test]
+    async fn test_complete_job_workflow() {
+        // 1. Connect to PostgreSQL
+        let db_pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect("postgresql://postgres:1VEJQT3DzOHGlSt5@db.stxylvdjqlwgoakdimvg.supabase.co:5432/postgres")
+            .await
+            .unwrap();
+
+        // 2. Connect to Redis
+        let client = Client::open("redis://127.0.0.1/").unwrap();
+
+        let redis = ConnectionManager::new(client)
+            .await
+            .unwrap();
+
+        // 3. Clear the test queue
+        let mut redis_conn = redis.clone();
+        let _: () = redis_conn.del("chromium:jobs").await.unwrap();
+
+        // Use an isolated test database!
+        sqlx::query("TRUNCATE TABLE jobs")
+            .execute(&db_pool)
+            .await
+            .unwrap();
+
+        // 4. Initialize Chromium
+        let mut chromium = Chromium {
+            db_pool: db_pool.clone(),
+            redis,
+            functions: HashMap::new(),
+            worker_count: 1,
+        };
+
+        // 5. Register handler
+        chromium.register(
+            "test_job".to_string(),
+            successful_handler,
+        ).await;
+
+        // 6. Enqueue job
+        let job_id = chromium.enqueue(
+            "test_job".to_string(),
+            Some(json!({"message": "Hello Chromium"})),
+            None,
+        ).await.unwrap();
+
+        // 7. Verify initial status
+        let initial_status: String = sqlx::query_scalar(
+            "SELECT status::text FROM jobs WHERE id = $1"
+        )
+        .bind(job_id)
+        .fetch_one(&db_pool)
+        .await
+        .unwrap();
+
+        assert_eq!(initial_status, "Queued");
+
+        // 8. Claim job from Redis
+        let job = chromium.claim_job().await.unwrap();
+
+        assert_eq!(job.id, job_id);
+
+        // 9. Execute job
+        let output = chromium.execute(job).await.unwrap();
+
+        assert_eq!(
+            output,
+            Some(json!({"message": "Hello Chromium"}))
+        );
+
+        // 10. Verify final status
+        let final_status: String = sqlx::query_scalar(
+            "SELECT status::text FROM jobs WHERE id = $1"
+        )
+        .bind(job_id)
+        .fetch_one(&db_pool)
+        .await
+        .unwrap();
+
+        assert_eq!(final_status, "Completed");
+
+        println!("Complete job workflow passed!");
+    }
+}
