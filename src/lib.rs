@@ -19,17 +19,20 @@ pub struct Chromium {
     pub worker_count: i32
 }
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone)]
 pub struct Job {
     pub id: Uuid,
     pub job: String,
     pub status: JobStatus,
     pub scheduled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
-    pub payload: Option<Value>
+    pub payload: Option<Value>,
+    pub retry_count: i64
 }
 #[derive(Debug, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "status", rename_all = "PascalCase")]
 #[serde(rename_all = "PascalCase")]
+#[derive(Clone)]
 pub enum JobStatus {
     Queued,
     Running,
@@ -153,7 +156,7 @@ impl Chromium {
         job
     }
 
-    async fn execute(&self, job: Job) -> Result<Option<Value>, sqlx::Error> {
+    async fn execute(&self, mut job: Job) -> Result<Option<Value>, sqlx::Error> {
         let function = match self.functions.get(&job.job) {
             Some(function) => *function,
             None => {
@@ -163,7 +166,7 @@ impl Chromium {
             }
         };
     
-        let payload = job.payload;
+        let payload = job.payload.clone();
     
         self.update_job_status(job.id, JobStatus::Running).await?;
     
@@ -176,6 +179,15 @@ impl Chromium {
             }
     
             None => {
+                self.update_job_status(job.id.clone(), JobStatus::Retrying).await?;
+            
+                job.retry_count += 1;
+            
+                if job.retry_count < 3 {
+                    let result = Box::pin(self.execute(job.clone())).await?;
+                    return Ok(result);
+                }
+            
                 self.update_job_status(job.id, JobStatus::Failed).await?;
                 Ok(None)
             }
