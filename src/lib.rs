@@ -49,9 +49,14 @@ pub struct Activity {
     pub max_retries: i32,
 }
 
-#[derive(Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 struct ActivityMessage {
+    dispatch_id: Uuid,
     activity_id: Uuid,
+    workflow_id: Uuid,
+    activity_type: String,
+    payload: Option<Value>,
+    max_retries: i32,
 }
 
 #[derive(Debug, Serialize, Deserialize, sqlx::Type)]
@@ -130,7 +135,7 @@ impl Chromium {
 
         self.activities.insert(activity_id, function);
 
-        // insert activity into Postgres.
+        // insert activity into postgres
         let result = sqlx::query(
             r#"
             INSERT INTO activities (
@@ -150,7 +155,7 @@ impl Chromium {
         .execute(&self.db_pool)
         .await;
 
-        // roll back in-memory registration if db insertion fails.
+        // roll back in-memory registration if db insertion fails
         if let Err(err) = result {
             self.activities.remove(&activity_id);
             return Err(err);
@@ -192,7 +197,7 @@ impl Chromium {
     }
 
     async fn seed_outbox(&self) {
-        //checking redis queue length
+        // checking redis queue length
         let mut redis = self.redis.clone();
         let queue_size: usize = redis
             .llen("chromium:workflows")
@@ -200,7 +205,7 @@ impl Chromium {
             .expect("Failed to get queue length");
 
         if queue_size < 20 {
-            //fetch workflows
+            // fetch workflows
             let workflows: Vec<Workflow> = sqlx::query_as(
                 r#"
                 SELECT * FROM workflows
@@ -309,45 +314,55 @@ impl Chromium {
         &self,
         activity: ActivityMessage,
     ) -> Result<Option<Value>, sqlx::Error> {
+    
         let function = match self.activities.get(&activity.activity_id) {
             Some(function) => *function,
             None => {
-                eprintln!("activity not registered: {}", activity.activity_id);
+                eprintln!("Activity handler not registered: {}", activity.activity_id);
                 return Ok(None);
             }
         };
-
-        let activity: Activity = sqlx::query_as(
-            r#"
-            SELECT * FROM activities
-            WHERE activity_id = $1
-            "#,
-        )
-        .bind(activity.activity_id)
-        .fetch_one(&self.db_pool)
-        .await
-        .expect("Failed to fetch activities");
-
-        let payload = activity.payload;
-
-        self.update_activity_status(activity.id, Status::Running)
+    
+        self.update_activity_status(activity.activity_id, Status::Running)
             .await?;
-
-        let fun_result = function(payload).await;
-
+    
+        let fun_result = function(activity.payload).await;
+    
         match fun_result {
             Some(output) => {
-                self.check_dependencies(activity.id, Some(output.clone()))
+                self.check_dependencies(activity.activity_id, Some(output.clone()))
                     .await?;
                 Ok(Some(output))
             }
-
+    
             None => {
-                self.update_activity_status(activity.id, Status::Failed)
-                    .await?;
+                self.handle_activity_failure(activity.activity_id).await?;
                 Ok(None)
             }
         }
+    }
+    
+    async fn handle_activity_failure(
+        &self,
+        activity_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            UPDATE activities
+            SET attempt = attempt + 1,
+                status = CASE
+                    WHEN attempt + 1 > max_retries THEN 'Failed'::status
+                    ELSE 'Retrying'::status
+                END,
+                updated_at = NOW()
+            WHERE id = $1
+            "#
+        )
+        .bind(activity_id)
+        .execute(&self.db_pool)
+        .await?;
+    
+        Ok(())
     }
 
     async fn check_dependencies(
@@ -357,7 +372,7 @@ impl Chromium {
     ) -> Result<(), sqlx::Error> {
         let mut tx = self.db_pool.begin().await?;
 
-        // mark activity as completed.
+        // mark activity as completed
         let completed = sqlx::query(
             r#"
             UPDATE activities
@@ -396,7 +411,7 @@ impl Chromium {
             .fetch_all(&mut *tx)
             .await?;
 
-            //  insert newly ready activities into the outbox.
+            //  insert newly ready activities into the outbox
             for id in ready_activities {
                 sqlx::query(
                     r#"
@@ -420,43 +435,50 @@ impl Chromium {
 
     async fn dispatch_to_redis(&self) -> Result<(), sqlx::Error> {
         let mut redis = self.redis.clone();
+    
         let pending_dispatches: Vec<ActivityMessage> = sqlx::query_as(
             r#"
-               SELECT * FROM activity_dispatch
-               LIMIT 20
-                "#,
+            SELECT
+                d.id AS dispatch_id,
+                a.id AS activity_id,
+                a.workflow_id,
+                a.activity_type,
+                a.payload,
+                a.max_retries
+            FROM activity_dispatch d
+            JOIN activities a ON a.id = d.activity_id
+            WHERE d.status = 'Pending'
+            ORDER BY d.created_at ASC
+            LIMIT 20
+            "#
         )
         .fetch_all(&self.db_pool)
-        .await
-        .expect("failed to get pending dispatch activities from activities 291");
-
+        .await?;
+    
         for dispatch in pending_dispatches {
-            let serialized_dispatch = serde_json::to_string(&ActivityMessage {
-                activity_id: dispatch.activity_id,
-            })
-            .expect("failed to serialize dispatch activity");
-
+            let serialized_dispatch = serde_json::to_string(&dispatch)
+                .expect("Failed to serialize activity message");
+    
             let _: usize = redis
                 .rpush("chromium:pending_dispatches", serialized_dispatch)
                 .await
-                .expect("failed to push into redis queue 301");
-
+                .expect("Failed to push activity into Redis");
+    
             sqlx::query(
                 r#"
-                    UPDATE activity_dispatch
-                    SET status = 'Published',
-                        published_at = NOW(),
-                        attempts = attempts + 1
-                    WHERE id = $1
-                      AND status = 'Pending'
-                    "#,
+                UPDATE activity_dispatch
+                SET status = 'Published',
+                    published_at = NOW(),
+                    attempts = attempts + 1
+                WHERE id = $1
+                  AND status = 'Pending'
+                "#
             )
-            .bind(dispatch.activity_id)
+            .bind(dispatch.dispatch_id)
             .execute(&self.db_pool)
-            .await
-            .expect("failed to publish 315");
+            .await?;
         }
-
+    
         Ok(())
     }
 
