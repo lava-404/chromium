@@ -6,7 +6,7 @@ use redis::Client;
 use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Error, Pool, Postgres};
+use sqlx::{Pool, Postgres};
 use uuid::Uuid;
 
 // rewrite all jobs as workflows
@@ -46,11 +46,12 @@ pub struct Activity {
     pub completed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub max_retries: i32,
 }
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 struct ActivityMessage {
-    activity_id: Uuid
+    activity_id: Uuid,
 }
 
 #[derive(Debug, Serialize, Deserialize, sqlx::Type)]
@@ -91,46 +92,44 @@ impl Chromium {
         // spawn workers
         for _ in 0..self.worker_count {
             let chromium = Arc::clone(&self);
-    
+
             tokio::spawn(async move {
                 chromium.worker_loop().await;
             });
         }
-    
+
         // spawn dispatcher
         let chromium = Arc::clone(&self);
-    
+
         tokio::spawn(async move {
             chromium.dispatcher().await;
         });
     }
 
     // stores an in memory hashmap of the id and the function code
-    pub async fn register_activity(
+    pub async fn add_activity(
         &mut self,
         workflow_name: String,
         activity_type: String,
         function: WorkflowHandler,
         payload: Option<Value>,
     ) -> Result<RegistrationStatus, sqlx::Error> {
-    
         // find the workflow id.
         let workflow_id: Uuid = sqlx::query_scalar(
             r#"
             SELECT workflow_id
             FROM workflows
             WHERE workflow_name = $1
-            "#
+            "#,
         )
         .bind(&workflow_name)
         .fetch_one(&self.db_pool)
         .await?;
-    
+
         let activity_id = Uuid::new_v4();
-    
 
         self.activities.insert(activity_id, function);
-    
+
         // insert activity into Postgres.
         let result = sqlx::query(
             r#"
@@ -142,7 +141,7 @@ impl Chromium {
                 payload
             )
             VALUES ($1, $2, $3, 'Queued', $4)
-            "#
+            "#,
         )
         .bind(activity_id)
         .bind(workflow_id)
@@ -150,20 +149,17 @@ impl Chromium {
         .bind(payload)
         .execute(&self.db_pool)
         .await;
-    
+
         // roll back in-memory registration if db insertion fails.
         if let Err(err) = result {
             self.activities.remove(&activity_id);
             return Err(err);
         }
-    
+
         Ok(RegistrationStatus::Registered)
     }
 
-    pub async fn enqueue(
-        &self,
-        workflow: Workflow,
-    ) -> Result<Uuid, sqlx::Error> {
+    pub async fn add_workflow(&self, workflow: Workflow) -> Result<Uuid, sqlx::Error> {
         sqlx::query(
             r#"
             INSERT INTO workflows (
@@ -176,7 +172,7 @@ impl Chromium {
                 lease_expires_at
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7)
-            "#
+            "#,
         )
         .bind(workflow.id)
         .bind(workflow.workflow_name)
@@ -187,11 +183,15 @@ impl Chromium {
         .bind(workflow.lease_expires_at)
         .execute(&self.db_pool)
         .await?;
-    
+
         Ok(workflow.id)
     }
 
-    async fn claim_workflow(&self) -> Option<Workflow> {
+    pub async fn activate_workflows(&self) {
+        self.seed_outbox().await;
+    }
+
+    async fn seed_outbox(&self) {
         //checking redis queue length
         let mut redis = self.redis.clone();
         let queue_size: usize = redis
@@ -216,7 +216,7 @@ impl Chromium {
             let workflow_ids: Vec<Uuid> = workflows.iter().map(|w| w.id).collect();
 
             // fetch activities for those workflows
-            let activities: Vec<Activity> = sqlx::query_as(
+            let _: Vec<Activity> = sqlx::query_as(
                 r#"
                 SELECT a.*
                 FROM activities a
@@ -236,7 +236,8 @@ impl Chromium {
             )
             .bind(&workflow_ids)
             .fetch_all(&self.db_pool)
-            .await.expect("failed to fetch activities, 1st take");
+            .await
+            .expect("failed to fetch activities, 1st take");
 
             // push the first batch of activities queried above into the outbox
             sqlx::query(
@@ -252,31 +253,110 @@ impl Chromium {
             )
             .bind(&workflow_ids)
             .execute(&self.db_pool)
-            .await.expect("failed to push activities to outbox, first take");
-
-            // check which activities are execution ready and push them to redis (have no dependecies/ executed dependecies)
-        }
-
-        let job_data: Option<String> = redis
-            .lpop("chromium:jobs", None)
             .await
-            .expect("failed to pop job from queue");
-        let job: Option<Workflow> = if let Some(data) = job_data {
-            Some(serde_json::from_str(&data).expect("failed to deserialize job"))
-        } else {
-            None
-        };
-
-        job
+            .expect("failed to push activities to outbox, first take");
+        }
     }
 
-    async fn complete_activity(
+    async fn update_activity_status(
+        &self,
+        activity_id: Uuid,
+        status: Status,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE activities SET status = $1 WHERE id = $2")
+            .bind(status)
+            .bind(activity_id)
+            .execute(&self.db_pool)
+            .await?;
+
+        Ok(())
+    }
+
+    async fn worker_loop(&self) {
+        let mut redis = self.redis.clone();
+
+        loop {
+            let message: Option<(String, String)> =
+                match redis.blpop("chromium:pending_dispatches", 5.0).await {
+                    Ok(message) => message,
+                    Err(err) => {
+                        eprintln!("Redis error: {err}");
+                        continue;
+                    }
+                };
+
+            let Some((_, data)) = message else {
+                continue;
+            };
+
+            let activity: ActivityMessage = match serde_json::from_str(&data) {
+                Ok(activity) => activity,
+                Err(err) => {
+                    eprintln!("Invalid activity message: {err}");
+                    continue;
+                }
+            };
+
+            match self.execute_activity(activity).await {
+                Ok(Some(output)) => println!("Activity completed: {output}"),
+                Ok(None) => {}
+                Err(err) => eprintln!("Activity execution failed: {err}"),
+            }
+        }
+    }
+
+    async fn execute_activity(
+        &self,
+        activity: ActivityMessage,
+    ) -> Result<Option<Value>, sqlx::Error> {
+        let function = match self.activities.get(&activity.activity_id) {
+            Some(function) => *function,
+            None => {
+                eprintln!("activity not registered: {}", activity.activity_id);
+                return Ok(None);
+            }
+        };
+
+        let activity: Activity = sqlx::query_as(
+            r#"
+            SELECT * FROM activities
+            WHERE activity_id = $1
+            "#,
+        )
+        .bind(activity.activity_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .expect("Failed to fetch activities");
+
+        let payload = activity.payload;
+
+        self.update_activity_status(activity.id, Status::Running)
+            .await?;
+
+        let fun_result = function(payload).await;
+
+        match fun_result {
+            Some(output) => {
+                self.check_dependencies(activity.id, Some(output.clone()))
+                    .await?;
+                Ok(Some(output))
+            }
+
+            None => {
+                self.update_activity_status(activity.id, Status::Failed)
+                    .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn check_dependencies(
         &self,
         activity_id: Uuid,
         output: Option<Value>,
     ) -> Result<(), sqlx::Error> {
         let mut tx = self.db_pool.begin().await?;
-    
+
         // mark activity as completed.
         let completed = sqlx::query(
             r#"
@@ -288,13 +368,13 @@ impl Chromium {
             WHERE id = $1
               AND status = 'Running'
             RETURNING id
-            "#
+            "#,
         )
         .bind(activity_id)
         .bind(output)
         .fetch_optional(&mut *tx)
         .await?;
-    
+
         // only propagate completion if this was a real state transition.
         if completed.is_some() {
             // decrement counters of dependent activities.
@@ -310,15 +390,14 @@ impl Chromium {
                 )
                 AND remaining_dependencies > 0
                 RETURNING id
-                "#
+                "#,
             )
             .bind(activity_id)
             .fetch_all(&mut *tx)
             .await?;
-    
+
             //  insert newly ready activities into the outbox.
             for id in ready_activities {
-
                 sqlx::query(
                     r#"
                     INSERT INTO activity_dispatch (activity_id)
@@ -327,82 +406,19 @@ impl Chromium {
                       AND remaining_dependencies = 0
                       AND status = 'Queued'
                     ON CONFLICT (activity_id) DO NOTHING
-                    "#
+                    "#,
                 )
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
             }
         }
-    
+
         tx.commit().await?;
         Ok(())
     }
 
-    async fn update_job_status(
-        &self,
-        job_id: Uuid,
-        job_status: Status,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE activities SET status = $1 WHERE id = $2")
-            .bind(job_status)
-            .bind(job_id)
-            .execute(&self.db_pool)
-            .await?;
-
-        Ok(())
-    }
-
-    async fn execute(&self, activity: ActivityMessage) -> Result<Option<Value>, sqlx::Error> {
-        let function = match self.activities.get(&) {
-            Some(function) => *function,
-            None => {
-                eprintln!("Handler not registered: {}", workflow.id);
-                self.update_job_status(job.id, Status::Failed)
-                    .await?;
-                return Ok(None);
-            }
-        };
-
-        let payload = job.payload;
-
-        self.update_job_status(job.id, Status::Running)
-            .await?;
-
-        let fun_result = function(payload).await;
-
-        match fun_result {
-            Some(output) => {
-                self.complete_activity(job.id, Some(output.clone())).await?;
-                Ok(Some(output))
-            }
-
-            None => {
-                self.update_job_status(job.id, Status::Failed)
-                    .await?;
-                Ok(None)
-            }
-        }
-    }
-
-    async fn worker_loop(&self) {
-        loop {
-            if let Some(job) = self.claim_workflow().await {
-                let result = self.execute(job).await;
-                match result {
-                    Ok(Some(output)) => {
-                        println!("{}", output)
-                    }
-                    Err(e) => {
-                        eprintln!("{}", e);
-                    }
-                    Ok(None) => {}
-                }
-            }
-        }
-    }
-
-    async fn dispatcher(&self) {
+    async fn dispatch_to_redis(&self) -> Result<(), sqlx::Error> {
         let mut redis = self.redis.clone();
         let pending_dispatches: Vec<ActivityMessage> = sqlx::query_as(
             r#"
@@ -411,16 +427,19 @@ impl Chromium {
                 "#,
         )
         .fetch_all(&self.db_pool)
-        .await.expect("failed to get pending dispatch activities from activities 291");
+        .await
+        .expect("failed to get pending dispatch activities from activities 291");
 
         for dispatch in pending_dispatches {
             let serialized_dispatch = serde_json::to_string(&ActivityMessage {
                 activity_id: dispatch.activity_id,
-            }).expect("failed to serialize dispatch activity");
+            })
+            .expect("failed to serialize dispatch activity");
 
             let _: usize = redis
                 .rpush("chromium:pending_dispatches", serialized_dispatch)
-                .await.expect("failed to push into redis queue 301");
+                .await
+                .expect("failed to push into redis queue 301");
 
             sqlx::query(
                 r#"
@@ -434,100 +453,20 @@ impl Chromium {
             )
             .bind(dispatch.activity_id)
             .execute(&self.db_pool)
-            .await.expect("failed to publish 315");
+            .await
+            .expect("failed to publish 315");
         }
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
-
-    fn successful_handler(
-        payload: Option<Value>,
-    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> {
-        Box::pin(async move { Some(payload.unwrap_or(json!({}))) })
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn test_complete_job_workflow() {
-        // 1. Connect to PostgreSQL
-        let db_pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect("postgresql://postgres:1VEJQT3DzOHGlSt5@db.stxylvdjqlwgoakdimvg.supabase.co:5432/postgres")
-            .await
-            .unwrap();
+    async fn dispatcher(&self) {
+        loop {
+            if let Err(err) = self.dispatch_to_redis().await {
+                eprintln!("Dispatcher error: {err}");
+            }
 
-        // 2. Connect to Redis
-        let client = Client::open("redis://127.0.0.1/").unwrap();
-
-        let redis = ConnectionManager::new(client).await.unwrap();
-
-        // 3. Clear the test queue
-        let mut redis_conn = redis.clone();
-        let _: () = redis_conn.del("chromium:jobs").await.unwrap();
-
-        // Use an isolated test database!
-        sqlx::query("TRUNCATE TABLE jobs")
-            .execute(&db_pool)
-            .await
-            .unwrap();
-
-        // 4. Initialize Chromium
-        let mut chromium = Chromium {
-            db_pool: db_pool.clone(),
-            redis,
-            activities: HashMap::new(),
-            worker_count: 1,
-        };
-
-        // 5. Register handler
-        chromium
-            .register("test_job".to_string(), successful_handler)
-            .await;
-
-        // 6. Enqueue job
-        let job_id = chromium
-            .enqueue(
-                "test_job".to_string(),
-                Some(json!({"message": "Hello Chromium"})),
-                None,
-            )
-            .await
-            .unwrap();
-
-        // 7. Verify initial status
-        let initial_status: String =
-            sqlx::query_scalar("SELECT status::text FROM jobs WHERE id = $1")
-                .bind(job_id)
-                .fetch_one(&db_pool)
-                .await
-                .unwrap();
-
-        assert_eq!(initial_status, "Queued");
-
-        // 8. Claim job from Redis
-        let job = chromium.claim_workflow().await.unwrap();
-
-        assert_eq!(job.id, job_id);
-
-        // 9. Execute job
-        let output = chromium.execute(job).await.unwrap();
-
-        assert_eq!(output, Some(json!({"message": "Hello Chromium"})));
-
-        // 10. Verify final status
-        let final_status: String =
-            sqlx::query_scalar("SELECT status::text FROM jobs WHERE id = $1")
-                .bind(job_id)
-                .fetch_one(&db_pool)
-                .await
-                .unwrap();
-
-        assert_eq!(final_status, "Completed");
-
-        println!("Complete job workflow passed!");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     }
 }
